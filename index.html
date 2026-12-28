@@ -1,0 +1,331 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <meta name="theme-color" content="#080d2b">
+    <meta name="description" content="Play neon-themed Tic Tac Toe online with friends in real time.">
+
+    <title>Neon Tic Tac Toe | Multiplayer</title>
+
+    <link rel="stylesheet" href="style.css">
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+
+    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;500;600;700;800&family=Poppins:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+
+    <script type="module" src="app.js"></script>
+</head>
+
+<body>
+
+    <div class="background-glow glow-one"></div>
+    <div class="background-glow glow-two"></div>
+
+    <header class="header">
+        <a href="./" class="logo">
+            <span class="logo-x">X</span>
+            <span class="logo-o">O</span>
+            <span class="logo-text">NEON TIC TAC TOE</span>
+        </a>
+
+        <div class="header-right">
+            <span class="online-indicator">
+                <span class="status-dot"></span>
+                MULTIPLAYER
+            </span>
+        </div>
+    </header>
+
+
+    <main class="main-container">
+
+        <!-- HOME / ROOM CREATION SCREEN -->
+
+        <section id="home-screen" class="screen">
+
+            <div class="hero-section">
+
+                <div class="hero-tag">
+                    <span class="hero-tag-dot"></span>
+                    REAL-TIME ONLINE MULTIPLAYER
+                </div>
+
+                <h1 class="main-title">
+                    TIC <span>TAC</span> TOE
+                </h1>
+
+                <p class="hero-description">
+                    Challenge your friends. Make your move.
+                    Own the grid.
+                </p>
+
+            </div>
+
+
+            <div class="setup-card">
+
+                <div class="card-heading">
+                    <h2>START YOUR GAME</h2>
+                    <p>Enter your name to get started</p>
+                </div>
+
+
+                <div class="input-group">
+
+                    <label for="player-name">YOUR PLAYER NAME</label>
+
+                    <input
+                        type="text"
+                        id="player-name"
+                        placeholder="Enter your name..."
+                        maxlength="18"
+                        autocomplete="nickname"
+                    >
+
+                </div>
+
+
+                <button id="create-room-btn" class="primary-btn">
+                    <span>CREATE NEW ROOM</span>
+                    <span class="btn-arrow">→</span>
+                </button>
+
+
+                <div class="separator">
+                    <span></span>
+                    <p>OR JOIN A FRIEND</p>
+                    <span></span>
+                </div>
+
+
+                <div class="input-group">
+
+                    <label for="room-code-input">ROOM CODE</label>
+
+                    <input
+                        type="text"
+                        id="room-code-input"
+                        placeholder="Enter room code..."
+                        maxlength="8"
+                        autocomplete="off"
+                    >
+
+                </div>
+
+
+                <button id="join-room-btn" class="secondary-btn">
+                    JOIN GAME
+                </button>
+
+
+                <p id="home-message" class="message-text" aria-live="polite"></p>
+
+            </div>
+
+            <div class="hero-footer">
+                <span>✦</span>
+                TWO PLAYERS. ONE WINNER.
+                <span>✦</span>
+            </div>
+
+        </section>
+
+
+
+        <!-- GAME SCREEN -->
+
+        <section id="game-screen" class="screen hidden">
+
+            <div class="game-topbar">
+
+                <div class="room-information">
+                    <span class="room-label">ROOM CODE</span>
+
+                    <div class="room-code-display">
+                        <span id="room-code-display">--------</span>
+
+                        <button id="copy-room-btn" class="icon-btn" title="Copy room code">
+                            <span>▣</span>
+                        </button>
+                    </div>
+                </div>
+
+
+                <button id="leave-room-btn" class="leave-btn">
+                    ← LEAVE GAME
+                </button>
+
+            </div>
+
+
+
+            <!-- SHAREABLE LINK -->
+
+            <div class="share-panel">
+
+                <div class="share-information">
+                    <span class="share-icon">↗</span>
+
+                    <div>
+                        <h3>INVITE YOUR FRIEND</h3>
+                        <p>Share this link to invite another player.</p>
+                    </div>
+                </div>
+
+                <button id="share-link-btn" class="share-btn">
+                    COPY INVITE LINK
+                </button>
+
+            </div>
+
+
+
+            <!-- PLAYER INFORMATION -->
+
+            <div class="players-container">
+
+                <div id="player-x-card" class="player-card active-player">
+
+                    <div class="player-symbol symbol-x">X</div>
+
+                    <div class="player-information">
+                        <span class="player-role">PLAYER X</span>
+                        <h3 id="player-x-name">Waiting...</h3>
+                        <span id="player-x-status" class="player-status">
+                            WAITING
+                        </span>
+                    </div>
+
+                    <div class="player-score">
+                        <span>SCORE</span>
+                        <strong id="player-x-score">0</strong>
+                    </div>
+
+                </div>
+
+
+
+                <div class="versus">VS</div>
+
+
+
+                <div id="player-o-card" class="player-card">
+
+                    <div class="player-symbol symbol-o">O</div>
+
+                    <div class="player-information">
+                        <span class="player-role">PLAYER O</span>
+                        <h3 id="player-o-name">Waiting...</h3>
+                        <span id="player-o-status" class="player-status">
+                            WAITING
+                        </span>
+                    </div>
+
+                    <div class="player-score">
+                        <span>SCORE</span>
+                        <strong id="player-o-score">0</strong>
+                    </div>
+
+                </div>
+
+            </div>
+
+
+
+            <!-- GAME STATUS -->
+
+            <div class="game-status-panel">
+
+                <div class="turn-indicator">
+                    <span class="turn-dot"></span>
+
+                    <p id="game-status" aria-live="polite">
+                        Waiting for another player...
+                    </p>
+                </div>
+
+                <div class="round-information">
+                    ROUND <span id="round-number">1</span>
+                </div>
+
+            </div>
+
+
+
+            <!-- TIC TAC TOE BOARD -->
+
+            <div class="board-container">
+
+                <div id="game-board" class="game-board">
+
+                    <button class="board-cell" data-index="0" aria-label="Cell 1"></button>
+                    <button class="board-cell" data-index="1" aria-label="Cell 2"></button>
+                    <button class="board-cell" data-index="2" aria-label="Cell 3"></button>
+
+                    <button class="board-cell" data-index="3" aria-label="Cell 4"></button>
+                    <button class="board-cell" data-index="4" aria-label="Cell 5"></button>
+                    <button class="board-cell" data-index="5" aria-label="Cell 6"></button>
+
+                    <button class="board-cell" data-index="6" aria-label="Cell 7"></button>
+                    <button class="board-cell" data-index="7" aria-label="Cell 8"></button>
+                    <button class="board-cell" data-index="8" aria-label="Cell 9"></button>
+
+                </div>
+
+            </div>
+
+
+
+            <!-- GAME RESULT -->
+
+            <div id="result-panel" class="result-panel hidden">
+
+                <h2 id="result-title">GAME OVER!</h2>
+
+                <p id="result-message"></p>
+
+                <button id="next-round-btn" class="primary-btn">
+                    PLAY NEXT ROUND →
+                </button>
+
+            </div>
+
+
+
+            <!-- GAME CONTROLS -->
+
+            <div class="game-controls">
+
+                <button id="reset-round-btn" class="control-btn">
+                    ↻ RESET ROUND
+                </button>
+
+                <button id="copy-room-code-btn" class="control-btn">
+                    ▣ COPY ROOM CODE
+                </button>
+
+            </div>
+
+
+            <p id="game-message" class="message-text" aria-live="polite"></p>
+
+
+            <div class="game-footer">
+                MADE FOR FRIENDS, BUILT FOR COMPETITION.
+            </div>
+
+        </section>
+
+    </main>
+
+
+    <footer class="site-footer">
+        <p>© 2026 NEON TIC TAC TOE · REAL-TIME MULTIPLAYER</p>
+    </footer>
+
+</body>
+</html>
