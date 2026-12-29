@@ -10,7 +10,7 @@ import {
   onDisconnect,
 } from './firebase.js';
 
-const ROOM_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const ROOM_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const WRITE_TIMEOUT_MS = 8000;
 const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const WIN_LINES = [
@@ -213,8 +213,35 @@ function showMatchError(message) {
   el.hidden = !message;
 }
 
-function isRoomExpired(room) {
-  return typeof room?.expiresAt === 'number' && room.expiresAt < Date.now();
+function isRoomExpired(room, now = Date.now()) {
+  if (!room) return true;
+
+  const px = room.players?.X;
+  const po = room.players?.O;
+  const playerCount = (px ? 1 : 0) + (po ? 1 : 0);
+  const connectedCount =
+    (px && px.connected !== false ? 1 : 0) +
+    (po && po.connected !== false ? 1 : 0);
+
+  // Two players in the match never expire, even after 30 minutes.
+  if (playerCount === 2) return false;
+
+  // A live player staying in an active match keeps the link alive
+  // so they can share it with a new player even after 30 minutes.
+  if (connectedCount >= 1 && room.hadTwoPlayers) return false;
+
+  // Empty room expires once it has crossed 30 minutes from creation
+  // or its stored expiresAt timestamp.
+  if (playerCount === 0) {
+    if (typeof room.createdAt === 'number' && now - room.createdAt >= ROOM_TTL_MS) {
+      return true;
+    }
+    return typeof room.expiresAt === 'number' && room.expiresAt <= now;
+  }
+
+  // Single player who never started a 2-player match (or disconnected):
+  // expires after 30 minutes.
+  return typeof room.expiresAt === 'number' && room.expiresAt <= now;
 }
 
 function cleanupPresence(markOffline = true) {
@@ -417,6 +444,7 @@ async function createRoom(e) {
       round: 1,
       draws: 0,
       outcome: '',
+      hadTwoPlayers: false,
       players: {
         [selectedMark]: hostPlayer,
       },
@@ -492,8 +520,9 @@ async function lookupRoom(raw) {
     const room = snap.val();
     if (isRoomExpired(room)) {
       banner.className = 'invite-banner is-error';
-      title.textContent = 'Invite link expired';
-      sub.textContent = 'Links expire after 6 hours. Create a new room to play.';
+      title.textContent = 'Game link expired!';
+      sub.textContent = '';
+      sub.hidden = true;
       badge.hidden = true;
       return;
     }
@@ -592,7 +621,7 @@ async function joinRoom(e) {
         }
 
         if (isRoomExpired(room)) {
-          failReason = 'This invite link has expired.';
+          failReason = 'Game link expired!';
           return undefined;
         }
 
@@ -616,6 +645,7 @@ async function joinRoom(e) {
 
         room.players = players;
         room.status = 'playing';
+        room.hadTwoPlayers = true;
         room.leftBy = null;
         room.turn = room.startingMark || 'X';
         room.expiresAt = Date.now() + ROOM_TTL_MS;
@@ -767,11 +797,13 @@ async function leaveMatch() {
       const seat = players[mark];
       if (!seat || seat.token !== token) return undefined;
 
+      const now = Date.now();
       const other = mark === 'X' ? 'O' : 'X';
       room.leftBy = seat.name || `Player ${mark}`;
       delete players[mark];
       if (players[other]) players[other].wins = 0;
 
+      const remaining = (players.X ? 1 : 0) + (players.O ? 1 : 0);
       room.players = players;
       room.status = 'waiting';
       room.board = Array(9).fill('');
@@ -783,7 +815,13 @@ async function leaveMatch() {
       room.winningLine = null;
       room.rematchVotes = null;
       room.history = null;
-      room.expiresAt = Date.now() + ROOM_TTL_MS;
+
+      if (remaining === 0) {
+        const createdAt = typeof room.createdAt === 'number' ? room.createdAt : now;
+        room.expiresAt = now - createdAt >= ROOM_TTL_MS ? now - 1 : createdAt + ROOM_TTL_MS;
+      } else {
+        room.expiresAt = now + ROOM_TTL_MS;
+      }
       return room;
     });
   } catch (err) {
@@ -824,6 +862,10 @@ function renderRoom(room) {
 
   $('round-label').textContent = `Round ${room.round || 1}`;
   $('draw-label').textContent = `${room.draws || 0} ${(room.draws || 0) === 1 ? 'draw' : 'draws'}`;
+  const scoreboardEl = document.querySelector('.scoreboard');
+  const boardShellEl = document.querySelector('.board-shell');
+  if (scoreboardEl) scoreboardEl.hidden = hasLeft;
+  if (boardShellEl) boardShellEl.hidden = hasLeft;
   $('left-card').hidden = !hasLeft;
   $('match-invite').hidden = hasLeft ? !revealInviteOnLeft : !isWaiting;
   $('leave-match-wrap').hidden = hasLeft;
@@ -942,15 +984,15 @@ $('open-room-btn').addEventListener('click', () => {
   showMatch();
   if (currentRoom) renderRoom(currentRoom);
 });
-$('back-btn').addEventListener('click', leaveRoom);
-$('brand-home').addEventListener('click', () => { if (inMatch) leaveRoom(); });
+$('back-btn').addEventListener('click', () => { if (inMatch) leaveMatch(); });
+$('brand-home').addEventListener('click', () => { if (inMatch) leaveMatch(); });
 $('brand-home').addEventListener('keydown', (e) => {
-  if ((e.key === 'Enter' || e.key === ' ') && inMatch) leaveRoom();
+  if ((e.key === 'Enter' || e.key === ' ') && inMatch) leaveMatch();
 });
-$('new-room-btn').addEventListener('click', leaveRoom);
+$('new-room-btn').addEventListener('click', leaveMatch);
 $('rematch-btn').addEventListener('click', toggleRematch);
 $('leave-match-btn').addEventListener('click', leaveMatch);
-$('left-new-room-btn').addEventListener('click', leaveRoom);
+$('left-new-room-btn').addEventListener('click', leaveMatch);
 $('left-share-btn').addEventListener('click', () => {
   if (!activeCode) return;
   revealInviteOnLeft = true;
@@ -985,7 +1027,7 @@ if (urlRoom) {
         if (snap.exists()) {
           const r = snap.val();
           const seat = r.players?.X?.token === savedToken ? 'X' : r.players?.O?.token === savedToken ? 'O' : null;
-          if (seat) {
+          if (seat && !isRoomExpired(r)) {
             activeCode = urlRoom;
             myMark = seat;
             myToken = savedToken;
