@@ -1,887 +1,948 @@
-
 import {
-    db,
-    loginUser,
-    ref,
-    get,
-    set,
-    update,
-    remove,
-    onValue,
-    onDisconnect,
-    runTransaction
-} from "./firebase.js";
+  db,
+  isFirebaseConfigured,
+  ref,
+  get,
+  set,
+  update,
+  onValue,
+  runTransaction,
+  onDisconnect,
+} from './firebase.js';
 
-// ========================================
-// DOM ELEMENTS
-// ========================================
-
-const homeScreen = document.getElementById("home-screen");
-const gameScreen = document.getElementById("game-screen");
-
-const playerNameInput = document.getElementById("player-name");
-const roomCodeInput = document.getElementById("room-code-input");
-
-const createRoomBtn = document.getElementById("create-room-btn");
-const joinRoomBtn = document.getElementById("join-room-btn");
-const copyRoomBtn = document.getElementById("copy-room-btn");
-const shareLinkBtn = document.getElementById("share-link-btn");
-const leaveRoomBtn = document.getElementById("leave-room-btn");
-
-const playerXCard = document.getElementById("player-x-card");
-const playerOCard = document.getElementById("player-o-card");
-
-const playerXName = document.getElementById("player-x-name");
-const playerOName = document.getElementById("player-o-name");
-
-const playerXStatus = document.getElementById("player-x-status");
-const playerOStatus = document.getElementById("player-o-status");
-
-const playerXScore = document.getElementById("player-x-score");
-const playerOScore = document.getElementById("player-o-score");
-
-const roomCodeDisplay = document.getElementById("room-code-display");
-const gameStatus = document.getElementById("game-status");
-const roundNumber = document.getElementById("round-number");
-
-const gameBoard = document.getElementById("game-board");
-const boardCells = document.querySelectorAll(".board-cell");
-
-const resultPanel = document.getElementById("result-panel");
-const resultTitle = document.getElementById("result-title");
-const resultMessage = document.getElementById("result-message");
-
-const nextRoundBtn = document.getElementById("next-round-btn");
-const resetRoundBtn = document.getElementById("reset-round-btn");
-
-const copyRoomCodeBtn = document.getElementById("copy-room-code-btn");
-
-const homeMessage = document.getElementById("home-message");
-const gameMessage = document.getElementById("game-message");
-
-// ========================================
-// GAME VARIABLES
-// ========================================
-
-let currentUser = null;
-let currentRoomId = null;
-let currentSymbol = null;
-
-let unsubscribeRoom = null;
-let busy = false;
-
-let currentRoomData = null;
-
-const winningPatterns = [
-    [0, 1, 2],
-    [3, 4, 5],
-    [6, 7, 8],
-    [0, 3, 6],
-    [1, 4, 7],
-    [2, 5, 8],
-    [0, 4, 8],
-    [2, 4, 6]
+const ROOM_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const WRITE_TIMEOUT_MS = 8000;
+const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+const WIN_LINES = [
+  [0, 1, 2], [3, 4, 5], [6, 7, 8],
+  [0, 3, 6], [1, 4, 7], [2, 5, 8],
+  [0, 4, 8], [2, 4, 6],
+];
+const CENTERS = [
+  [16.67, 16.67], [50, 16.67], [83.33, 16.67],
+  [16.67, 50],    [50, 50],    [83.33, 50],
+  [16.67, 83.33], [50, 83.33], [83.33, 83.33],
 ];
 
-// ========================================
-// HELPER FUNCTIONS
-// ========================================
+const $ = (id) => document.getElementById(id);
 
-function getPlayerName() {
-    return (
-        playerNameInput.value.trim().slice(0, 20) ||
-        "Player"
-    );
+let selectedMark = 'X';
+let activeCode = null;
+let myMark = null;
+let myToken = null;
+let inMatch = false;
+let currentRoom = null;
+let unsubscribe = null;
+let presenceRef = null;
+let lookupTimer = null;
+let lookupSeq = 0;
+let isSubmittingMove = false;
+let muted = safeGetLocal('gridly_muted') === '1';
+
+if (window.location.protocol === 'file:') {
+  $('protocol-warning').hidden = false;
+}
+
+// --- Safe storage & URL helpers ---
+function safeGetLocal(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function safeSetLocal(key, val) {
+  try { localStorage.setItem(key, val); } catch { /* ignore */ }
+}
+function safeGetSession(key) {
+  try { return sessionStorage.getItem(key); } catch { return null; }
+}
+function safeSetSession(key, val) {
+  try { sessionStorage.setItem(key, val); } catch { /* ignore */ }
+}
+function safeReplaceUrl(url) {
+  try { history.replaceState({}, '', url); } catch { /* ignore */ }
+}
+
+// --- Core helpers ---
+function cleanName(raw, fallback) {
+  const name = (raw || '').replace(/\s+/g, ' ').trim().slice(0, 24);
+  return name || fallback;
+}
+
+function randomChunk(len) {
+  const bytes = new Uint8Array(len);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => ALPHABET[b % ALPHABET.length]).join('');
 }
 
 function generateRoomCode() {
-    const characters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return `${randomChunk(3)}-${randomChunk(3)}`;
+}
 
-    let code = "";
+function generateToken() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
-    for (let i = 0; i < 6; i++) {
-        code += characters.charAt(
-            Math.floor(Math.random() * characters.length)
-        );
+function parseRoomCode(raw) {
+  if (!raw) return null;
+  const text = raw.trim().toLowerCase();
+  const match = text.match(/[?&]room=([a-z0-9-]+)/i) || text.match(/\/play\/([a-z0-9-]+)/i);
+  const chars = (match ? match[1] : text).replace(/[^a-z0-9]/g, '');
+  return chars.length === 6 ? `${chars.slice(0, 3)}-${chars.slice(3, 6)}` : null;
+}
+
+function shareUrl(code) {
+  const base = `${window.location.origin}${window.location.pathname}`;
+  return `${base}?room=${encodeURIComponent(code)}`;
+}
+
+function normalizeBoard(rawBoard) {
+  const out = Array(9).fill('');
+  if (rawBoard) {
+    for (let i = 0; i < 9; i++) {
+      const val = rawBoard[i];
+      out[i] = val === 'X' || val === 'O' ? val : '';
     }
-
-    return code;
+  }
+  return out;
 }
 
-function showHomeMessage(message, isError = false) {
-    homeMessage.textContent = message;
-    homeMessage.style.color = isError ? "#ff5577" : "#00f5e9";
+function toArray(value) {
+  if (Array.isArray(value)) return value.filter((item) => item !== undefined && item !== null);
+  if (value && typeof value === 'object') return Object.values(value);
+  return [];
 }
 
-function showGameMessage(message, isError = false) {
-    gameMessage.textContent = message;
-    gameMessage.style.color = isError ? "#ff5577" : "#00f5e9";
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out. Check your internet connection and databaseURL in firebase.js.`));
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function showHomeScreen() {
-    homeScreen.classList.remove("hidden");
-    gameScreen.classList.add("hidden");
+function explainFirebaseError(err) {
+  if (!isFirebaseConfigured || !db) {
+    return 'Paste your real firebaseConfig (including databaseURL) into firebase.js first.';
+  }
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '').toLowerCase();
+  if (code.includes('permission_denied') || code.includes('permission-denied') || msg.includes('permission_denied')) {
+    return 'Realtime Database blocked this request (PERMISSION_DENIED). Publish the Realtime Database rules in Firebase Console.';
+  }
+  if (msg.includes('network') || code.includes('unavailable')) {
+    return 'Cannot reach Realtime Database right now. Check your internet connection and databaseURL.';
+  }
+  return err?.message || 'Unexpected Firebase error. Open the browser console for details.';
 }
 
-function showGameScreen() {
-    homeScreen.classList.add("hidden");
-    gameScreen.classList.remove("hidden");
-}
-
-function getPlayerSymbol(room, uid) {
-    if (room?.players?.X?.uid === uid) return "X";
-    if (room?.players?.O?.uid === uid) return "O";
-
-    return null;
-}
-
-function isPlayerOnline(room, symbol) {
-    const player = room?.players?.[symbol];
-
-    if (!player) return false;
-
-    return Boolean(room?.presence?.[player.uid]);
-}
-
-function getWinningPattern(board) {
-    for (const pattern of winningPatterns) {
-        const [a, b, c] = pattern;
-
-        if (
-            board[a] &&
-            board[a] === board[b] &&
-            board[a] === board[c]
-        ) {
-            return pattern;
-        }
+function checkOutcome(board) {
+  for (const [a, b, c] of WIN_LINES) {
+    if (board[a] && board[a] === board[b] && board[a] === board[c]) {
+      return { outcome: board[a], winningLine: [a, b, c] };
     }
-
-    return null;
+  }
+  if (board.every((cell) => cell === 'X' || cell === 'O')) {
+    return { outcome: 'draw', winningLine: [] };
+  }
+  return { outcome: '', winningLine: [] };
 }
 
-function getRoomReference(roomId = currentRoomId) {
-    return ref(db, `rooms/${roomId}`);
+function beep(freq, dur = 0.12, type = 'triangle', delay = 0) {
+  if (muted) return;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return;
+  const ctx = beep.ctx || (beep.ctx = new Ctx());
+  if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+  const now = ctx.currentTime + delay;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, now);
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(0.07, now + 0.015);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(now);
+  osc.stop(now + dur + 0.02);
 }
 
-// ========================================
-// FIREBASE PRESENCE
-// ========================================
-
-async function registerPresence(roomId, uid) {
-    const presenceRef = ref(
-        db,
-        `rooms/${roomId}/presence/${uid}`
-    );
-
-    // Remove the player's presence automatically
-    // when their connection to Firebase is lost.
-    await onDisconnect(presenceRef).remove();
-
-    // Mark player as online.
-    await set(presenceRef, {
-        connected: true,
-        lastSeen: Date.now()
-    });
-}
-
-// ========================================
-// CREATE ROOM
-// ========================================
-
-async function createRoom() {
-    if (busy) return;
-
-    busy = true;
-    createRoomBtn.disabled = true;
-
+async function copyText(text, btnEl, defaultText) {
+  let ok = false;
+  if (navigator.clipboard && window.isSecureContext) {
     try {
-        showHomeMessage("Creating your room...");
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+  }
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch {
+      ok = false;
+    }
+  }
+  btnEl.textContent = ok ? 'Copied' : 'Select link';
+  setTimeout(() => { btnEl.textContent = defaultText; }, 1700);
+}
 
-        currentUser = await loginUser();
+function setShareLinkEl(el, url) {
+  el.href = url;
+  el.textContent = url.replace(/^https?:\/\//, '');
+}
 
-        const roomId = generateRoomCode();
-        const roomRef = getRoomReference(roomId);
+function showMatchError(message) {
+  const el = $('match-error');
+  el.textContent = message;
+  el.hidden = !message;
+}
 
-        const roomData = {
-            status: "waiting",
+function isRoomExpired(room) {
+  return typeof room?.expiresAt === 'number' && room.expiresAt < Date.now();
+}
 
-            createdAt: Date.now(),
+function cleanupPresence() {
+  if (presenceRef) {
+    const oldRef = presenceRef;
+    presenceRef = null;
+    onDisconnect(oldRef).cancel().catch(() => {});
+    set(oldRef, false).catch(() => {});
+  }
+}
 
-            players: {
-                X: {
-                    uid: currentUser.uid,
-                    name: getPlayerName()
-                },
-                O: null
-            },
+function attachPresence(code, mark) {
+  if (!db || !code || !mark) return;
+  cleanupPresence();
+  presenceRef = ref(db, `rooms/${code}/players/${mark}/connected`);
+  set(presenceRef, true).catch(() => {});
+  onDisconnect(presenceRef).set(false).catch(() => {});
+}
 
-            presence: {
-                [currentUser.uid]: {
-                    connected: true,
-                    lastSeen: Date.now()
-                }
-            },
+// --- Tabs & Mark Picker ---
+function switchTab(tab) {
+  const isHost = tab === 'host';
+  $('tab-host').classList.toggle('active', isHost);
+  $('tab-host').setAttribute('aria-selected', String(isHost));
+  $('tab-join').classList.toggle('active', !isHost);
+  $('tab-join').setAttribute('aria-selected', String(!isHost));
+  $('panel-host').hidden = !isHost;
+  $('panel-join').hidden = isHost;
+}
 
-            board: ["", "", "", "", "", "", "", "", ""],
+function resetPendingHostRoom() {
+  if (!inMatch) {
+    if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+    cleanupPresence();
+    activeCode = null;
+    myMark = null;
+    myToken = null;
+    currentRoom = null;
+    $('share-box').hidden = true;
+    $('create-btn').textContent = 'Generate shareable link';
+  }
+}
 
-            turn: "X",
+function setMarkChoice(mark) {
+  if (selectedMark !== mark) resetPendingHostRoom();
+  selectedMark = mark;
+  $('pick-x').className = `mark-card ${mark === 'X' ? 'selected-x' : ''}`;
+  $('pick-o').className = `mark-card ${mark === 'O' ? 'selected-o' : ''}`;
+  $('pick-x').setAttribute('aria-pressed', String(mark === 'X'));
+  $('pick-o').setAttribute('aria-pressed', String(mark === 'O'));
+  const other = mark === 'X' ? 'O' : 'X';
+  $('assign-hint').innerHTML =
+    `Your friend will automatically play as <strong class="mark-${other.toLowerCase()}">${other}</strong> when they open the link.`;
+}
 
-            round: 1,
+// --- Views ---
+function showLobby() {
+  inMatch = false;
+  showMatchError('');
+  $('lobby-view').hidden = false;
+  $('match-view').hidden = true;
+  $('lobby-pill').hidden = false;
+  $('match-controls').hidden = true;
+  $('back-btn').hidden = true;
+}
 
-            scores: {
-                X: 0,
-                O: 0
-            },
+function showMatch() {
+  if (!activeCode) return;
+  inMatch = true;
+  showMatchError('');
+  $('lobby-view').hidden = true;
+  $('match-view').hidden = false;
+  $('lobby-pill').hidden = true;
+  $('match-controls').hidden = false;
+  $('back-btn').hidden = false;
+  $('header-room-code').textContent = activeCode;
+  setShareLinkEl($('match-share-url'), shareUrl(activeCode));
+  $('match-opponent-mark').textContent = `Opponent gets ${myMark === 'X' ? 'O' : 'X'}`;
+}
 
-            result: null
+function leaveRoom() {
+  if (unsubscribe) {
+    unsubscribe();
+    unsubscribe = null;
+  }
+  cleanupPresence();
+  activeCode = null;
+  myMark = null;
+  myToken = null;
+  currentRoom = null;
+  $('share-box').hidden = true;
+  $('create-btn').textContent = 'Generate shareable link';
+  $('create-error').hidden = true;
+  $('join-error').hidden = true;
+  safeReplaceUrl(window.location.pathname);
+  showLobby();
+  switchTab('host');
+}
+
+// --- Realtime Subscription ---
+function subscribeRoom(code) {
+  if (unsubscribe) unsubscribe();
+  let prevMoves = -1;
+  let prevStatus = null;
+
+  if (myMark) attachPresence(code, myMark);
+
+  unsubscribe = onValue(
+    ref(db, `rooms/${code}`),
+    (snap) => {
+      if (!snap.exists()) {
+        if (inMatch) showMatchError('This room was deleted or expired.');
+        return;
+      }
+
+      const room = snap.val();
+      const board = normalizeBoard(room.board);
+      const movesNow = board.filter(Boolean).length;
+
+      // Auto-enter match when Player 2 joins
+      if (!inMatch && room.players?.X && room.players?.O) {
+        $('waiting-status').textContent = 'Player 2 connected!';
+        beep(520, 0.14, 'sine', 0);
+        beep(680, 0.18, 'sine', 0.08);
+        safeReplaceUrl(`?room=${encodeURIComponent(code)}`);
+        showMatch();
+      }
+
+      if (prevStatus !== null) {
+        if (room.status === 'finished' && prevStatus !== 'finished') {
+          if (room.outcome === 'draw') beep(360, 0.18, 'triangle');
+          else beep(room.outcome === myMark ? 660 : 320, 0.25, 'sine');
+        } else if (movesNow > prevMoves && room.status === 'playing') {
+          beep(room.turn === myMark ? 400 : 540, 0.1, 'triangle');
+        }
+      }
+
+      prevMoves = movesNow;
+      prevStatus = room.status;
+      currentRoom = room;
+      if (inMatch) renderRoom(room);
+    },
+    (err) => {
+      console.error('Realtime Database listener error:', err);
+      const msg = explainFirebaseError(err);
+      if (inMatch) {
+        showMatchError(msg);
+      } else {
+        $('create-error').textContent = msg;
+        $('create-error').hidden = false;
+      }
+    }
+  );
+}
+
+// --- Create Room ---
+async function createRoom(e) {
+  if (e) e.preventDefault();
+  $('create-error').hidden = true;
+
+  if (!isFirebaseConfigured || !db) {
+    $('create-error').textContent = explainFirebaseError(null);
+    $('create-error').hidden = false;
+    return;
+  }
+
+  const name = cleanName($('host-name').value, 'Maya');
+  safeSetLocal('gridly_name', name);
+
+  const btn = $('create-btn');
+  btn.disabled = true;
+  btn.textContent = 'Creating live room...';
+
+  if (unsubscribe) {
+    unsubscribe();
+    unsubscribe = null;
+  }
+  cleanupPresence();
+
+  try {
+    const code = generateRoomCode();
+    const token = generateToken();
+    const now = Date.now();
+    const hostPlayer = {
+      name,
+      mark: selectedMark,
+      isHost: true,
+      wins: 0,
+      connected: true,
+      token,
+    };
+
+    const roomData = {
+      code,
+      status: 'waiting',
+      board: Array(9).fill(''),
+      turn: 'X',
+      startingMark: 'X',
+      round: 1,
+      draws: 0,
+      outcome: '',
+      players: {
+        [selectedMark]: hostPlayer,
+      },
+      createdAt: now,
+      expiresAt: now + ROOM_TTL_MS,
+    };
+
+    await withTimeout(set(ref(db, `rooms/${code}`), roomData), WRITE_TIMEOUT_MS, 'Creating room');
+
+    activeCode = code;
+    myMark = selectedMark;
+    myToken = token;
+    currentRoom = roomData;
+    safeSetSession(`gridly_token_${code}`, token);
+
+    const url = shareUrl(code);
+    setShareLinkEl($('share-url'), url);
+    $('waiting-status').textContent = 'Waiting for player 2';
+    $('share-box').hidden = false;
+    btn.textContent = 'Generate new link';
+
+    subscribeRoom(code);
+  } catch (err) {
+    console.error('Create room failed:', err);
+    $('create-error').textContent = explainFirebaseError(err);
+    $('create-error').hidden = false;
+    btn.textContent = 'Generate shareable link';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// --- Lookup Room Preview ---
+async function lookupRoom(raw) {
+  const mySeq = ++lookupSeq;
+  const code = parseRoomCode(raw);
+  const banner = $('invite-banner');
+  const title = $('invite-title');
+  const sub = $('invite-subtitle');
+  const badge = $('invite-badge');
+
+  if (!code) {
+    banner.className = 'invite-banner is-o';
+    title.textContent = 'Enter a room code to join';
+    sub.textContent = 'You are automatically assigned the remaining icon';
+    badge.textContent = 'O';
+    badge.className = 'invite-badge mark-o';
+    badge.hidden = false;
+    return;
+  }
+
+  if (!isFirebaseConfigured || !db) {
+    banner.className = 'invite-banner is-error';
+    title.textContent = 'Firebase not configured';
+    sub.textContent = 'Paste your firebaseConfig (with databaseURL) in firebase.js first.';
+    badge.hidden = true;
+    return;
+  }
+
+  try {
+    const snap = await withTimeout(get(ref(db, `rooms/${code}`)), WRITE_TIMEOUT_MS, 'Checking room');
+    if (mySeq !== lookupSeq) return;
+
+    if (!snap.exists()) {
+      banner.className = 'invite-banner is-error';
+      title.textContent = 'Room not found';
+      sub.textContent = 'Double-check the link or ask your friend for a new one.';
+      badge.hidden = true;
+      return;
+    }
+
+    const room = snap.val();
+    if (isRoomExpired(room)) {
+      banner.className = 'invite-banner is-error';
+      title.textContent = 'Invite link expired';
+      sub.textContent = 'Links expire after 6 hours. Create a new room to play.';
+      badge.hidden = true;
+      return;
+    }
+
+    const available = !room.players?.X ? 'X' : !room.players?.O ? 'O' : null;
+    if (!available) {
+      banner.className = 'invite-banner is-error';
+      title.textContent = 'Match is already full';
+      sub.textContent = `Room ${code} already has both players seated.`;
+      badge.hidden = true;
+      return;
+    }
+
+    const host = room.players?.X?.isHost ? room.players.X : room.players?.O;
+    banner.className = `invite-banner ${available === 'X' ? 'is-x' : 'is-o'}`;
+    title.textContent = `${host?.name || 'Your friend'} invited you to a match`;
+    sub.textContent = `You are automatically assigned ${available === 'X' ? 'Neon Pink X' : 'Aqua Blue O'}`;
+    badge.textContent = available;
+    badge.className = `invite-badge ${available === 'X' ? 'mark-x' : 'mark-o'}`;
+    badge.hidden = false;
+  } catch (err) {
+    if (mySeq !== lookupSeq) return;
+    console.error('Lookup failed:', err);
+    banner.className = 'invite-banner is-error';
+    title.textContent = 'Could not check room';
+    sub.textContent = explainFirebaseError(err);
+    badge.hidden = true;
+  }
+}
+
+// --- Join Room ---
+async function joinRoom(e) {
+  e.preventDefault();
+  $('join-error').hidden = true;
+
+  if (!isFirebaseConfigured || !db) {
+    $('join-error').textContent = explainFirebaseError(null);
+    $('join-error').hidden = false;
+    return;
+  }
+
+  const code = parseRoomCode($('join-input').value);
+  if (!code) {
+    $('join-error').textContent = 'Enter a valid room link or 6-character code.';
+    $('join-error').hidden = false;
+    return;
+  }
+
+  const name = cleanName($('guest-name').value, 'Liam');
+  safeSetLocal('gridly_name', name);
+  const btn = $('join-btn');
+  btn.disabled = true;
+  btn.textContent = 'Joining match...';
+
+  try {
+    const savedToken = safeGetSession(`gridly_token_${code}`);
+    const roomRef = ref(db, `rooms/${code}`);
+
+    const checkSnap = await withTimeout(get(roomRef), WRITE_TIMEOUT_MS, 'Checking room');
+    if (!checkSnap.exists()) {
+      throw new Error('Room not found or expired.');
+    }
+
+    let joinedMark = null;
+    let joinedToken = null;
+    let failReason = null;
+
+    const txResult = await withTimeout(
+      runTransaction(roomRef, (room) => {
+        // RTDB invokes transaction once with cached null before server value
+        if (room === null) return room;
+
+        joinedMark = null;
+        joinedToken = null;
+        failReason = null;
+
+        const players = room.players || {};
+        if (savedToken && players.X?.token === savedToken) {
+          joinedMark = 'X';
+          joinedToken = savedToken;
+          players.X.connected = true;
+          room.players = players;
+          return room;
+        }
+        if (savedToken && players.O?.token === savedToken) {
+          joinedMark = 'O';
+          joinedToken = savedToken;
+          players.O.connected = true;
+          room.players = players;
+          return room;
+        }
+
+        if (isRoomExpired(room)) {
+          failReason = 'This invite link has expired.';
+          return undefined;
+        }
+
+        const available = !players.X ? 'X' : !players.O ? 'O' : null;
+        if (!available) {
+          failReason = 'This match already has two players.';
+          return undefined;
+        }
+
+        const token = generateToken();
+        joinedMark = available;
+        joinedToken = token;
+        players[available] = {
+          name,
+          mark: available,
+          isHost: false,
+          wins: 0,
+          connected: true,
+          token,
         };
 
-        const result = await runTransaction(
-            roomRef,
-            currentData => {
-                if (currentData !== null) return;
-
-                return roomData;
-            }
-        );
-
-        if (!result.committed) {
-            throw new Error("Room code collision. Please try again.");
-        }
-
-        await registerPresence(roomId, currentUser.uid);
-        
-        currentRoomId = roomId;
-        currentSymbol = "X";
-
-        listenToRoom();
-
-        showGameScreen();
-
-    } catch (error) {
-        console.error("Create room error:", error);
-
-        showHomeMessage(
-            "Unable to create room. Check your Firebase connection.",
-            true
-        );
-
-    } finally {
-        busy = false;
-        createRoomBtn.disabled = false;
-    }
-}
-
-// ========================================
-// JOIN ROOM
-// ========================================
-
-async function joinRoom(roomId) {
-    if (busy) return;
-
-    roomId = roomId.trim().toUpperCase();
-
-    if (!roomId) {
-        showHomeMessage("Please enter a room code.", true);
-        return;
-    }
-
-    if (!/^[A-Z0-9]{6}$/.test(roomId)) {
-        showHomeMessage("Enter a valid 6-character room code.", true);
-        return;
-    }
-
-    busy = true;
-    joinRoomBtn.disabled = true;
-
-    try {
-        showHomeMessage("Joining room...");
-
-        currentUser = await loginUser();
-
-        const roomRef = getRoomReference(roomId);
-
-        const roomSnapshot = await get(roomRef);
-
-        if (!roomSnapshot.exists()) {
-            throw new Error("Room not found. Check the room code.");
-        }
-
-        await registerPresence(roomId, currentUser.uid);
-
-        const transactionResult = await runTransaction(
-            roomRef,
-            room => {
-                if (!room || !room.players) return;
-
-                // Already a member of this room.
-                if (
-                    room.players.X?.uid === currentUser.uid ||
-                    room.players.O?.uid === currentUser.uid
-                ) {
-                    return room;
-                }
-
-                const xOnline = Boolean(
-                    room.players.X &&
-                    room.presence?.[room.players.X.uid]
-                );
-
-                const oOnline = Boolean(
-                    room.players.O &&
-                    room.presence?.[room.players.O.uid]
-                );
-
-                // Take the first vacant or disconnected seat.
-                let symbol = null;
-
-                if (!room.players.X || !xOnline) {
-                    symbol = "X";
-                } else if (!room.players.O || !oOnline) {
-                    symbol = "O";
-                }
-
-                // Both seats are occupied.
-                if (!symbol) return;
-
-                room.players[symbol] = {
-                    uid: currentUser.uid,
-                    name: getPlayerName()
-                };
-
-                if (!room.presence) {
-                    room.presence = {};
-                }
-
-                room.presence[currentUser.uid] = {
-                    connected: true,
-                    lastSeen: Date.now()
-                };
-
-                room.status = "playing";
-
-                return room;
-            }
-        );
-
-        if (!transactionResult.committed) {
-            throw new Error(
-                "This room is unavailable or already has two players."
-            );
-        }
-
-        const updatedRoom = transactionResult.snapshot.val();
-
-        currentRoomId = roomId;
-        currentSymbol = getPlayerSymbol(
-            updatedRoom,
-            currentUser.uid
-        );
-
-        if (!currentSymbol) {
-            throw new Error("Unable to join this room.");
-        }
-
-        listenToRoom();
-
-        showGameScreen();
-
-    } catch (error) {
-        console.error("Join room error:", error);
-
-        // Remove temporary presence if joining failed.
-        if (currentUser && roomId) {
-            try {
-                await remove(
-                    ref(
-                        db,
-                        `rooms/${roomId}/presence/${currentUser.uid}`
-                    )
-                );
-            } catch (cleanupError) {
-                console.error(cleanupError);
-            }
-        }
-
-        showHomeMessage(
-            error.message || "Unable to join room.",
-            true
-        );
-
-    } finally {
-        busy = false;
-        joinRoomBtn.disabled = false;
-    }
-}
-
-// ========================================
-// LISTEN TO ROOM IN REAL TIME
-// ========================================
-
-function listenToRoom() {
-    if (unsubscribeRoom) {
-        unsubscribeRoom();
-    }
-
-    const roomRef = getRoomReference();
-
-    unsubscribeRoom = onValue(
-        roomRef,
-        snapshot => {
-            if (!snapshot.exists()) {
-                showGameMessage("This room no longer exists.", true);
-                return;
-            }
-
-            const room = snapshot.val();
-
-            currentRoomData = room;
-
-            currentSymbol = getPlayerSymbol(
-                room,
-                currentUser.uid
-            );
-
-            renderGame(room);
-        },
-        error => {
-            console.error("Room listener error:", error);
-            showGameMessage("Connection problem. Please refresh.", true);
-        }
-    );
-}
-
-// ========================================
-// RENDER GAME
-// ========================================
-
-function renderGame(room) {
-    roomCodeDisplay.textContent = currentRoomId;
-
-    const xPlayer = room.players?.X;
-    const oPlayer = room.players?.O;
-
-    const xOnline = isPlayerOnline(room, "X");
-    const oOnline = isPlayerOnline(room, "O");
-
-    playerXName.textContent = xPlayer?.name || "Waiting...";
-    playerOName.textContent = oPlayer?.name || "Waiting...";
-
-    playerXStatus.textContent = xPlayer
-        ? (xOnline ? "Online" : "Disconnected")
-        : "Waiting for player";
-
-    playerOStatus.textContent = oPlayer
-        ? (oOnline ? "Online" : "Disconnected")
-        : "Waiting for player";
-
-    playerXScore.textContent = room.scores?.X ?? 0;
-    playerOScore.textContent = room.scores?.O ?? 0;
-
-    roundNumber.textContent = room.round || 1;
-
-    playerXCard.classList.toggle(
-        "active-player",
-        room.turn === "X" &&
-        xOnline &&
-        oOnline &&
-        !room.result
+        room.players = players;
+        room.status = 'playing';
+        room.turn = room.startingMark || 'X';
+        room.expiresAt = Date.now() + ROOM_TTL_MS;
+        return room;
+      }),
+      WRITE_TIMEOUT_MS,
+      'Joining room'
     );
 
-    playerOCard.classList.toggle(
-        "active-player",
-        room.turn === "O" &&
-        xOnline &&
-        oOnline &&
-        !room.result
-    );
-
-    // Render board.
-    const board = room.board || Array(9).fill("");
-
-    boardCells.forEach((cell, index) => {
-        const mark = board[index] || "";
-
-        cell.textContent = mark;
-
-        cell.classList.toggle("mark-x", mark === "X");
-        cell.classList.toggle("mark-o", mark === "O");
-
-        cell.classList.remove("winning-cell");
-
-        const gameReady = xOnline && oOnline;
-
-        cell.disabled = Boolean(
-            mark ||
-            room.result ||
-            !gameReady ||
-            room.turn !== currentSymbol ||
-            !currentSymbol
-        );
-    });
-
-    // Display game status.
-    if (!xOnline || !oOnline) {
-        gameStatus.textContent = "Waiting for another player...";
-    } else if (room.result) {
-        gameStatus.textContent = "Round finished!";
-    } else if (room.turn === currentSymbol) {
-        gameStatus.textContent = "Your turn!";
-    } else {
-        gameStatus.textContent = `Waiting for ${room.turn}...`;
+    if (!txResult.committed || !joinedMark || !joinedToken) {
+      throw new Error(failReason || 'Could not join that room.');
     }
 
-    // Display result.
-    if (room.result) {
-        resultPanel.classList.remove("hidden");
-
-        if (room.result.winner === "draw") {
-            resultTitle.textContent = "It's a Draw!";
-            resultMessage.textContent = "Nobody wins this round.";
-        } else {
-            resultTitle.textContent =
-                `${room.result.winner} Wins!`;
-
-            const winnerName =
-                room.players?.[room.result.winner]?.name || "Player";
-
-            resultMessage.textContent =
-                `${winnerName} won this round!`;
-        }
-
-        if (room.result.winningPattern) {
-            room.result.winningPattern.forEach(index => {
-                boardCells[index].classList.add("winning-cell");
-            });
-        }
-
-    } else {
-        resultPanel.classList.add("hidden");
-    }
-
-    nextRoundBtn.disabled = !room.result || !xOnline || !oOnline;
-    resetRoundBtn.disabled = !room.result || !xOnline || !oOnline;
-
-    // Display connection message.
-    if (!xOnline || !oOnline) {
-        showGameMessage("Another player is needed to continue.");
-    } else {
-        showGameMessage("");
-    }
+    activeCode = code;
+    myMark = joinedMark;
+    myToken = joinedToken;
+    safeSetSession(`gridly_token_${code}`, joinedToken);
+    safeReplaceUrl(`?room=${encodeURIComponent(code)}`);
+    showMatch();
+    subscribeRoom(code);
+  } catch (err) {
+    console.error('Join failed:', err);
+    $('join-error').textContent = explainFirebaseError(err);
+    $('join-error').hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Join live match';
+  }
 }
 
-// ========================================
-// MAKE A MOVE
-// ========================================
-
+// --- Gameplay ---
 async function makeMove(index) {
-    if (!currentRoomId || !currentSymbol || busy) return;
+  if (!activeCode || !myMark || !myToken || !db || isSubmittingMove) return;
+  isSubmittingMove = true;
+  showMatchError('');
+  const roomRef = ref(db, `rooms/${activeCode}`);
 
-    busy = true;
+  try {
+    await runTransaction(roomRef, (room) => {
+      if (room === null) return room;
 
-    try {
-        const roomRef = getRoomReference();
+      const seat = room.players?.[myMark];
+      const board = normalizeBoard(room.board);
 
-        const result = await runTransaction(
-            roomRef,
-            room => {
-                if (!room || !room.players) return;
+      if (room.status !== 'playing' || !seat || seat.token !== myToken) return undefined;
+      if (room.turn !== myMark || board[index] !== '') return undefined;
 
-                const symbol = getPlayerSymbol(
-                    room,
-                    currentUser.uid
-                );
+      board[index] = myMark;
+      room.board = board;
+      room.expiresAt = Date.now() + ROOM_TTL_MS;
 
-                if (!symbol) return;
+      const { outcome, winningLine } = checkOutcome(board);
+      if (outcome) {
+        room.status = 'finished';
+        room.outcome = outcome;
+        room.winningLine = winningLine.length ? winningLine : null;
+        room.rematchVotes = null;
 
-                if (
-                    !room.presence?.[room.players.X?.uid] ||
-                    !room.presence?.[room.players.O?.uid]
-                ) return;
-
-                if (room.result) return;
-
-                if (room.turn !== symbol) return;
-
-                if (room.board[index] !== "") return;
-
-                room.board[index] = symbol;
-
-                const winningPattern = getWinningPattern(
-                    room.board
-                );
-
-                if (winningPattern) {
-                    room.result = {
-                        winner: symbol,
-                        winningPattern
-                    };
-
-                    room.scores[symbol] =
-                        (room.scores[symbol] || 0) + 1;
-
-                } else if (room.board.every(cell => cell !== "")) {
-                    room.result = {
-                        winner: "draw",
-                        winningPattern: null
-                    };
-
-                } else {
-                    room.turn = symbol === "X" ? "O" : "X";
-                }
-
-                return room;
-            }
-        );
-
-        if (!result.committed) {
-            showGameMessage("Move not accepted. Please try again.", true);
-        }
-
-    } catch (error) {
-        console.error("Move error:", error);
-        showGameMessage("Unable to make your move.", true);
-
-    } finally {
-        busy = false;
-    }
-}
-
-// ========================================
-// NEXT ROUND / RESET ROUND
-// ========================================
-
-async function startNewRound(incrementRound = true) {
-    if (!currentRoomId || busy) return;
-
-    busy = true;
-
-    try {
-        const roomRef = getRoomReference();
-
-        await runTransaction(
-            roomRef,
-            room => {
-                if (!room || !room.result) return;
-
-                const symbol = getPlayerSymbol(
-                    room,
-                    currentUser.uid
-                );
-
-                if (!symbol) return;
-
-                if (
-                    !room.presence?.[room.players.X?.uid] ||
-                    !room.presence?.[room.players.O?.uid]
-                ) return;
-
-                room.board = ["", "", "", "", "", "", "", "", ""];
-
-                room.turn = "X";
-
-                room.result = null;
-
-                if (incrementRound) {
-                    room.round = (room.round || 1) + 1;
-                }
-
-                return room;
-            }
-        );
-
-    } catch (error) {
-        console.error("New round error:", error);
-        showGameMessage("Unable to start the next round.", true);
-
-    } finally {
-        busy = false;
-    }
-}
-
-// ========================================
-// LEAVE ROOM
-// ========================================
-
-async function leaveRoom() {
-    if (!currentRoomId || !currentUser || busy) return;
-
-    busy = true;
-
-    const roomId = currentRoomId;
-    const uid = currentUser.uid;
-
-    try {
-        const roomRef = getRoomReference(roomId);
-
-        await runTransaction(
-            roomRef,
-            room => {
-                if (!room) return;
-
-                const symbol = getPlayerSymbol(room, uid);
-
-                if (!symbol) return room;
-
-                room.players[symbol] = null;
-
-                if (room.presence) {
-                    delete room.presence[uid];
-                }
-
-                room.status = "waiting";
-
-                room.board = ["", "", "", "", "", "", "", "", ""];
-
-                room.turn = "X";
-
-                room.result = null;
-
-                return room;
-            }
-        );
-
-        if (unsubscribeRoom) {
-            unsubscribeRoom();
-            unsubscribeRoom = null;
-        }
-
-        currentRoomId = null;
-        currentSymbol = null;
-        currentRoomData = null;
-
-        showHomeScreen();
-
-        showHomeMessage("You left the room.");
-
-    } catch (error) {
-        console.error("Leave room error:", error);
-        showGameMessage("Unable to leave room.", true);
-
-    } finally {
-        busy = false;
-    }
-}
-
-// ========================================
-// COPY ROOM CODE
-// ========================================
-
-async function copyRoomCode() {
-    if (!currentRoomId) return;
-
-    try {
-        await navigator.clipboard.writeText(currentRoomId);
-        showGameMessage("Room code copied!");
-    } catch (error) {
-        showGameMessage("Unable to copy room code.", true);
-    }
-}
-
-// ========================================
-// SHARE ROOM LINK
-// ========================================
-
-async function shareRoomLink() {
-    if (!currentRoomId) return;
-
-    const url = new URL(window.location.href);
-
-    url.searchParams.set("room", currentRoomId);
-
-    try {
-        if (navigator.share) {
-            await navigator.share({
-                title: "Join my Tic-Tac-Toe game",
-                text: "Let's play Tic-Tac-Toe together!",
-                url: url.toString()
-            });
+        if (outcome === 'draw') {
+          room.draws = (room.draws || 0) + 1;
         } else {
-            await navigator.clipboard.writeText(url.toString());
-
-            showGameMessage("Invite link copied!");
+          room.players[outcome].wins = (room.players[outcome].wins || 0) + 1;
         }
 
-    } catch (error) {
-        if (error.name !== "AbortError") {
-            console.error("Share error:", error);
-            showGameMessage("Unable to share the room link.", true);
-        }
-    }
-}
+        const winnerName = outcome === 'draw' ? '' : (room.players[outcome]?.name || `Player ${outcome}`);
+        const prevHistory = toArray(room.history);
+        room.history = [
+          {
+            round: room.round || 1,
+            outcome,
+            winnerName,
+            moves: board.filter(Boolean).length,
+          },
+          ...prevHistory,
+        ].slice(0, 8);
+      } else {
+        room.turn = room.turn === 'X' ? 'O' : 'X';
+      }
 
-// ========================================
-// BUTTON EVENT LISTENERS
-// ========================================
-
-createRoomBtn.addEventListener("click", createRoom);
-
-joinRoomBtn.addEventListener("click", () => {
-    joinRoom(roomCodeInput.value);
-});
-
-roomCodeInput.addEventListener("keydown", event => {
-    if (event.key === "Enter") {
-        joinRoom(roomCodeInput.value);
-    }
-});
-
-copyRoomBtn.addEventListener("click", copyRoomCode);
-
-copyRoomCodeBtn.addEventListener("click", copyRoomCode);
-
-shareLinkBtn.addEventListener("click", shareRoomLink);
-
-leaveRoomBtn.addEventListener("click", leaveRoom);
-
-nextRoundBtn.addEventListener("click", () => {
-    startNewRound(true);
-});
-
-resetRoundBtn.addEventListener("click", () => {
-    startNewRound(false);
-});
-
-// ========================================
-// BOARD EVENT LISTENERS
-// ========================================
-
-boardCells.forEach((cell, index) => {
-    cell.addEventListener("click", () => {
-        makeMove(index);
+      return room;
     });
-});
-
-// ========================================
-// INITIALIZE APPLICATION
-// ========================================
-
-async function initializeApp() {
-    try {
-        currentUser = await loginUser();
-
-        // If someone opens an invitation link,
-        // automatically fill in its room code.
-        const url = new URL(window.location.href);
-
-        const invitedRoom = url.searchParams.get("room");
-
-        if (invitedRoom) {
-            roomCodeInput.value = invitedRoom.toUpperCase();
-
-            showHomeMessage(
-                "Invitation detected! Enter your name and join the room."
-            );
-        }
-
-    } catch (error) {
-        console.error("Application initialization error:", error);
-
-        showHomeMessage(
-            "Firebase connection failed. Please check your configuration.",
-            true
-        );
-    }
+  } catch (err) {
+    console.error('Move failed:', err);
+    showMatchError(explainFirebaseError(err));
+  } finally {
+    isSubmittingMove = false;
+  }
 }
 
-initializeApp();
+async function toggleRematch() {
+  if (!activeCode || !myMark || !myToken || !db) return;
+  const roomRef = ref(db, `rooms/${activeCode}`);
+
+  try {
+    await runTransaction(roomRef, (room) => {
+      if (room === null) return room;
+      if (room.status !== 'finished') return undefined;
+      if (room.players?.[myMark]?.token !== myToken) return undefined;
+
+      const votes = new Set(toArray(room.rematchVotes));
+      if (votes.has(myMark)) votes.delete(myMark);
+      else votes.add(myMark);
+
+      if (votes.has('X') && votes.has('O')) {
+        const nextStarter = room.startingMark === 'X' ? 'O' : 'X';
+        room.status = 'playing';
+        room.board = Array(9).fill('');
+        room.startingMark = nextStarter;
+        room.turn = nextStarter;
+        room.outcome = '';
+        room.winningLine = null;
+        room.rematchVotes = null;
+        room.round = (room.round || 1) + 1;
+        room.expiresAt = Date.now() + ROOM_TTL_MS;
+      } else {
+        room.rematchVotes = Array.from(votes);
+      }
+
+      return room;
+    });
+  } catch (err) {
+    showMatchError(explainFirebaseError(err));
+  }
+}
+
+async function resetScores() {
+  if (!activeCode || !currentRoom || !db) return;
+  try {
+    const updates = {
+      draws: 0,
+      history: null,
+      round: 1,
+      startingMark: 'X',
+      turn: 'X',
+      board: Array(9).fill(''),
+      outcome: '',
+      winningLine: null,
+      rematchVotes: null,
+      status: currentRoom.players?.X && currentRoom.players?.O ? 'playing' : 'waiting',
+      expiresAt: Date.now() + ROOM_TTL_MS,
+    };
+    if (currentRoom.players?.X) updates['players/X/wins'] = 0;
+    if (currentRoom.players?.O) updates['players/O/wins'] = 0;
+    await update(ref(db, `rooms/${activeCode}`), updates);
+  } catch (err) {
+    showMatchError(explainFirebaseError(err));
+  }
+}
+
+// --- Render ---
+function renderRoom(room) {
+  const px = room.players?.X || null;
+  const po = room.players?.O || null;
+  const board = normalizeBoard(room.board);
+  const winningLine = toArray(room.winningLine);
+  const isPlaying = room.status === 'playing';
+  const isFinished = room.status === 'finished';
+  const isWaiting = room.status === 'waiting';
+
+  $('name-x').textContent = px ? `${px.name}${myMark === 'X' ? ' (You)' : ''}` : 'Open slot';
+  $('sub-x').textContent = px ? (px.connected === false ? 'Away' : 'Neon Pink') : 'Waiting';
+  $('score-x').textContent = String(px?.wins ?? 0);
+  $('card-x').className = `player-card ${isPlaying && room.turn === 'X' ? 'active-x' : ''}`;
+
+  $('name-o').textContent = po ? `${po.name}${myMark === 'O' ? ' (You)' : ''}` : 'Open slot';
+  $('sub-o').textContent = po ? (po.connected === false ? 'Away' : 'Aqua Blue') : 'Waiting';
+  $('score-o').textContent = String(po?.wins ?? 0);
+  $('card-o').className = `player-card reverse ${isPlaying && room.turn === 'O' ? 'active-o' : ''}`;
+
+  $('round-label').textContent = `Round ${room.round || 1}`;
+  $('draw-label').textContent = `${room.draws || 0} ${(room.draws || 0) === 1 ? 'draw' : 'draws'}`;
+  $('match-invite').hidden = !isWaiting;
+
+  const h = $('status-headline');
+  const sub = $('status-sub');
+  if (isWaiting) {
+    h.textContent = 'Waiting for player 2 to join';
+    h.className = 'mark-o';
+    sub.textContent = '';
+  } else if (isFinished) {
+    if (room.outcome === 'draw') {
+      h.textContent = "It's a draw!";
+      h.className = '';
+    } else {
+      const winnerName = room.players?.[room.outcome]?.name || `Player ${room.outcome}`;
+      h.textContent = `${winnerName} has won!`;
+      h.className = room.outcome === 'X' ? 'mark-x' : 'mark-o';
+    }
+    sub.textContent = '';
+  } else {
+    const activeName = room.players?.[room.turn]?.name || room.turn;
+    h.textContent = room.turn === myMark ? 'Your turn' : `${activeName}'s turn`;
+    h.className = room.turn === 'X' ? 'mark-x' : 'mark-o';
+    sub.textContent = room.turn === myMark
+      ? `Tap an empty square to place your ${myMark}.`
+      : `Waiting for ${activeName} to move.`;
+  }
+
+  const boardEl = $('board');
+  const winSet = new Set(winningLine);
+  boardEl.innerHTML = '';
+
+  board.forEach((cell, i) => {
+    const btn = document.createElement('button');
+    const playable = isPlaying && room.turn === myMark && cell === '';
+    btn.type = 'button';
+    btn.disabled = !playable;
+    btn.className = `cell ${playable ? 'playable' : ''} ${winSet.has(i) ? (cell === 'X' ? 'win-x' : 'win-o') : ''}`;
+    btn.setAttribute('aria-label', `Square ${i + 1}, ${cell || 'empty'}`);
+    if (cell) {
+      const span = document.createElement('span');
+      span.className = `glyph ${cell === 'X' ? 'mark-x' : 'mark-o'}`;
+      span.textContent = cell;
+      btn.appendChild(span);
+    }
+    btn.addEventListener('click', () => makeMove(i));
+    boardEl.appendChild(btn);
+  });
+
+  const svg = $('win-line-svg');
+  if (winningLine.length === 3) {
+    const [x1, y1] = CENTERS[winningLine[0]];
+    const [x2, y2] = CENTERS[winningLine[2]];
+    const line = $('win-line');
+    line.setAttribute('x1', x1);
+    line.setAttribute('y1', y1);
+    line.setAttribute('x2', x2);
+    line.setAttribute('y2', y2);
+    line.setAttribute('stroke', room.outcome === 'X' ? '#FF2E93' : '#00F5D4');
+    svg.hidden = false;
+  } else {
+    svg.hidden = true;
+  }
+
+  $('result-card').hidden = !isFinished;
+  if (isFinished) {
+    const votes = toArray(room.rematchVotes);
+    const other = myMark === 'X' ? 'O' : 'X';
+    const iVoted = votes.includes(myMark);
+    const otherVoted = votes.includes(other);
+    $('result-title').textContent = h.textContent;
+    $('result-sub').textContent = otherVoted && !iVoted
+      ? `${room.players?.[other]?.name || 'Opponent'} wants a rematch.`
+      : iVoted && !otherVoted
+        ? `Waiting for ${room.players?.[other]?.name || 'opponent'} to accept...`
+        : 'Starting player alternates next round.';
+    $('rematch-btn').textContent = iVoted ? 'Cancel rematch' : otherVoted ? 'Accept rematch' : 'Play again';
+  }
+
+  const hist = toArray(room.history);
+  $('history-section').hidden = hist.length === 0;
+  const list = $('history-list');
+  list.innerHTML = '';
+  hist.slice(0, 5).forEach((entry) => {
+    const row = document.createElement('div');
+    row.className = 'history-item';
+    const rNum = document.createElement('span');
+    rNum.className = 'mono muted';
+    rNum.textContent = `R${entry.round}`;
+    const label = document.createElement('span');
+    label.className = entry.outcome === 'X' ? 'mark-x' : entry.outcome === 'O' ? 'mark-o' : '';
+    label.textContent = entry.outcome === 'draw' ? 'Draw' : `${entry.winnerName} (${entry.outcome})`;
+    const moves = document.createElement('span');
+    moves.className = 'mono muted';
+    moves.textContent = `${entry.moves} moves`;
+    row.append(rNum, label, moves);
+    list.appendChild(row);
+  });
+}
+
+// --- Events & Boot ---
+$('tab-host').addEventListener('click', () => switchTab('host'));
+$('tab-join').addEventListener('click', () => switchTab('join'));
+$('pick-x').addEventListener('click', () => setMarkChoice('X'));
+$('pick-o').addEventListener('click', () => setMarkChoice('O'));
+$('panel-host').addEventListener('submit', createRoom);
+$('panel-join').addEventListener('submit', joinRoom);
+$('open-room-btn').addEventListener('click', () => {
+  showMatch();
+  if (currentRoom) renderRoom(currentRoom);
+});
+$('back-btn').addEventListener('click', leaveRoom);
+$('brand-home').addEventListener('click', () => { if (inMatch) leaveRoom(); });
+$('brand-home').addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && inMatch) leaveRoom();
+});
+$('new-room-btn').addEventListener('click', leaveRoom);
+$('rematch-btn').addEventListener('click', toggleRematch);
+$('reset-scores-btn').addEventListener('click', resetScores);
+
+$('copy-btn').addEventListener('click', () => activeCode && copyText(shareUrl(activeCode), $('copy-btn'), 'Copy'));
+$('match-copy-btn').addEventListener('click', () => activeCode && copyText(shareUrl(activeCode), $('match-copy-btn'), 'Copy'));
+$('header-copy-btn').addEventListener('click', () => activeCode && copyText(shareUrl(activeCode), $('header-copy-state'), 'Copy'));
+
+$('mute-btn').textContent = muted ? '🔇' : '🔊';
+$('mute-btn').addEventListener('click', () => {
+  muted = !muted;
+  safeSetLocal('gridly_muted', muted ? '1' : '0');
+  $('mute-btn').textContent = muted ? '🔇' : '🔊';
+});
+
+$('join-input').addEventListener('input', (e) => {
+  clearTimeout(lookupTimer);
+  lookupTimer = setTimeout(() => lookupRoom(e.target.value), 200);
+});
+
+const savedName = safeGetLocal('gridly_name');
+if (savedName) $('host-name').value = savedName;
+
+const urlRoom = parseRoomCode(new URLSearchParams(window.location.search).get('room'));
+if (urlRoom) {
+  const savedToken = safeGetSession(`gridly_token_${urlRoom}`);
+  if (savedToken && isFirebaseConfigured && db) {
+    get(ref(db, `rooms/${urlRoom}`))
+      .then((snap) => {
+        if (snap.exists()) {
+          const r = snap.val();
+          const seat = r.players?.X?.token === savedToken ? 'X' : r.players?.O?.token === savedToken ? 'O' : null;
+          if (seat) {
+            activeCode = urlRoom;
+            myMark = seat;
+            myToken = savedToken;
+            showMatch();
+            subscribeRoom(urlRoom);
+            return;
+          }
+        }
+        switchTab('join');
+        $('join-input').value = urlRoom;
+        lookupRoom(urlRoom);
+      })
+      .catch(() => {
+        switchTab('join');
+        $('join-input').value = urlRoom;
+        lookupRoom(urlRoom);
+      });
+  } else {
+    switchTab('join');
+    $('join-input').value = urlRoom;
+    lookupRoom(urlRoom);
+  }
+}
