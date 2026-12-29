@@ -37,6 +37,7 @@ let presenceRef = null;
 let lookupTimer = null;
 let lookupSeq = 0;
 let isSubmittingMove = false;
+let revealInviteOnLeft = false;
 let muted = safeGetLocal('gridly_muted') === '1';
 
 if (window.location.protocol === 'file:') {
@@ -55,6 +56,9 @@ function safeGetSession(key) {
 }
 function safeSetSession(key, val) {
   try { sessionStorage.setItem(key, val); } catch { /* ignore */ }
+}
+function safeRemoveSession(key) {
+  try { sessionStorage.removeItem(key); } catch { /* ignore */ }
 }
 function safeReplaceUrl(url) {
   try { history.replaceState({}, '', url); } catch { /* ignore */ }
@@ -213,12 +217,12 @@ function isRoomExpired(room) {
   return typeof room?.expiresAt === 'number' && room.expiresAt < Date.now();
 }
 
-function cleanupPresence() {
+function cleanupPresence(markOffline = true) {
   if (presenceRef) {
     const oldRef = presenceRef;
     presenceRef = null;
     onDisconnect(oldRef).cancel().catch(() => {});
-    set(oldRef, false).catch(() => {});
+    if (markOffline) set(oldRef, false).catch(() => {});
   }
 }
 
@@ -280,13 +284,13 @@ function showLobby() {
 function showMatch() {
   if (!activeCode) return;
   inMatch = true;
+  revealInviteOnLeft = false;
   showMatchError('');
   $('lobby-view').hidden = true;
   $('match-view').hidden = false;
   $('lobby-pill').hidden = true;
   $('match-controls').hidden = false;
   $('back-btn').hidden = false;
-  $('header-room-code').textContent = activeCode;
   setShareLinkEl($('match-share-url'), shareUrl(activeCode));
   $('match-opponent-mark').textContent = `Opponent gets ${myMark === 'X' ? 'O' : 'X'}`;
 }
@@ -301,6 +305,7 @@ function leaveRoom() {
   myMark = null;
   myToken = null;
   currentRoom = null;
+  revealInviteOnLeft = false;
   $('share-box').hidden = true;
   $('create-btn').textContent = 'Generate shareable link';
   $('create-error').hidden = true;
@@ -452,6 +457,7 @@ async function lookupRoom(raw) {
   const title = $('invite-title');
   const sub = $('invite-subtitle');
   const badge = $('invite-badge');
+  sub.hidden = false;
 
   if (!code) {
     banner.className = 'invite-banner is-o';
@@ -496,12 +502,17 @@ async function lookupRoom(raw) {
     if (!available) {
       banner.className = 'invite-banner is-error';
       title.textContent = 'Match is already full';
-      sub.textContent = `Room ${code} already has both players seated.`;
+      sub.textContent = '';
+      sub.hidden = true;
       badge.hidden = true;
       return;
     }
 
-    const host = room.players?.X?.isHost ? room.players.X : room.players?.O;
+    const host = room.players?.X?.isHost
+      ? room.players.X
+      : room.players?.O?.isHost
+        ? room.players.O
+        : room.players?.X || room.players?.O;
     banner.className = `invite-banner ${available === 'X' ? 'is-x' : 'is-o'}`;
     title.textContent = `${host?.name || 'Your friend'} invited you to a match`;
     sub.textContent = `You are automatically assigned ${available === 'X' ? 'Neon Pink X' : 'Aqua Blue O'}`;
@@ -605,6 +616,7 @@ async function joinRoom(e) {
 
         room.players = players;
         room.status = 'playing';
+        room.leftBy = null;
         room.turn = room.startingMark || 'X';
         room.expiresAt = Date.now() + ROOM_TTL_MS;
         return room;
@@ -729,28 +741,59 @@ async function toggleRematch() {
   }
 }
 
-async function resetScores() {
-  if (!activeCode || !currentRoom || !db) return;
-  try {
-    const updates = {
-      draws: 0,
-      history: null,
-      round: 1,
-      startingMark: 'X',
-      turn: 'X',
-      board: Array(9).fill(''),
-      outcome: '',
-      winningLine: null,
-      rematchVotes: null,
-      status: currentRoom.players?.X && currentRoom.players?.O ? 'playing' : 'waiting',
-      expiresAt: Date.now() + ROOM_TTL_MS,
-    };
-    if (currentRoom.players?.X) updates['players/X/wins'] = 0;
-    if (currentRoom.players?.O) updates['players/O/wins'] = 0;
-    await update(ref(db, `rooms/${activeCode}`), updates);
-  } catch (err) {
-    showMatchError(explainFirebaseError(err));
+async function leaveMatch() {
+  if (!activeCode || !myMark || !myToken || !db) {
+    leaveRoom();
+    return;
   }
+
+  const code = activeCode;
+  const mark = myMark;
+  const token = myToken;
+  const btn = $('leave-match-btn');
+  btn.disabled = true;
+
+  if (unsubscribe) {
+    unsubscribe();
+    unsubscribe = null;
+  }
+  cleanupPresence(false);
+
+  try {
+    await runTransaction(ref(db, `rooms/${code}`), (room) => {
+      if (room === null) return room;
+
+      const players = room.players || {};
+      const seat = players[mark];
+      if (!seat || seat.token !== token) return undefined;
+
+      const other = mark === 'X' ? 'O' : 'X';
+      room.leftBy = seat.name || `Player ${mark}`;
+      delete players[mark];
+      if (players[other]) players[other].wins = 0;
+
+      room.players = players;
+      room.status = 'waiting';
+      room.board = Array(9).fill('');
+      room.startingMark = 'X';
+      room.turn = 'X';
+      room.round = 1;
+      room.draws = 0;
+      room.outcome = '';
+      room.winningLine = null;
+      room.rematchVotes = null;
+      room.history = null;
+      room.expiresAt = Date.now() + ROOM_TTL_MS;
+      return room;
+    });
+  } catch (err) {
+    console.error('Leave match failed:', err);
+  } finally {
+    btn.disabled = false;
+  }
+
+  safeRemoveSession(`gridly_token_${code}`);
+  leaveRoom();
 }
 
 // --- Render ---
@@ -762,27 +805,41 @@ function renderRoom(room) {
   const isPlaying = room.status === 'playing';
   const isFinished = room.status === 'finished';
   const isWaiting = room.status === 'waiting';
+  const hasLeft = isWaiting && Boolean(room.leftBy);
+  if (!hasLeft) revealInviteOnLeft = false;
 
+  const subX = px ? (px.connected === false ? 'Away' : '') : 'Waiting';
   $('name-x').textContent = px ? `${px.name}${myMark === 'X' ? ' (You)' : ''}` : 'Open slot';
-  $('sub-x').textContent = px ? (px.connected === false ? 'Away' : 'Neon Pink') : 'Waiting';
+  $('sub-x').textContent = subX;
+  $('sub-x').hidden = !subX;
   $('score-x').textContent = String(px?.wins ?? 0);
   $('card-x').className = `player-card ${isPlaying && room.turn === 'X' ? 'active-x' : ''}`;
 
+  const subO = po ? (po.connected === false ? 'Away' : '') : 'Waiting';
   $('name-o').textContent = po ? `${po.name}${myMark === 'O' ? ' (You)' : ''}` : 'Open slot';
-  $('sub-o').textContent = po ? (po.connected === false ? 'Away' : 'Aqua Blue') : 'Waiting';
+  $('sub-o').textContent = subO;
+  $('sub-o').hidden = !subO;
   $('score-o').textContent = String(po?.wins ?? 0);
   $('card-o').className = `player-card reverse ${isPlaying && room.turn === 'O' ? 'active-o' : ''}`;
 
   $('round-label').textContent = `Round ${room.round || 1}`;
   $('draw-label').textContent = `${room.draws || 0} ${(room.draws || 0) === 1 ? 'draw' : 'draws'}`;
-  $('match-invite').hidden = !isWaiting;
+  $('left-card').hidden = !hasLeft;
+  $('match-invite').hidden = hasLeft ? !revealInviteOnLeft : !isWaiting;
+  $('leave-match-wrap').hidden = hasLeft;
 
   const h = $('status-headline');
   const sub = $('status-sub');
   if (isWaiting) {
-    h.textContent = 'Waiting for player 2 to join';
-    h.className = 'mark-o';
-    sub.textContent = '';
+    if (hasLeft) {
+      h.textContent = `${room.leftBy} has left`;
+      h.className = '';
+      sub.textContent = '';
+    } else {
+      h.textContent = 'Waiting for player 2 to join';
+      h.className = 'mark-o';
+      sub.textContent = '';
+    }
   } else if (isFinished) {
     if (room.outcome === 'draw') {
       h.textContent = "It's a draw!";
@@ -892,11 +949,17 @@ $('brand-home').addEventListener('keydown', (e) => {
 });
 $('new-room-btn').addEventListener('click', leaveRoom);
 $('rematch-btn').addEventListener('click', toggleRematch);
-$('reset-scores-btn').addEventListener('click', resetScores);
+$('leave-match-btn').addEventListener('click', leaveMatch);
+$('left-new-room-btn').addEventListener('click', leaveRoom);
+$('left-share-btn').addEventListener('click', () => {
+  if (!activeCode) return;
+  revealInviteOnLeft = true;
+  $('match-invite').hidden = false;
+  copyText(shareUrl(activeCode), $('left-share-btn'), 'Share game link');
+});
 
 $('copy-btn').addEventListener('click', () => activeCode && copyText(shareUrl(activeCode), $('copy-btn'), 'Copy'));
 $('match-copy-btn').addEventListener('click', () => activeCode && copyText(shareUrl(activeCode), $('match-copy-btn'), 'Copy'));
-$('header-copy-btn').addEventListener('click', () => activeCode && copyText(shareUrl(activeCode), $('header-copy-state'), 'Copy'));
 
 $('mute-btn').textContent = muted ? '🔇' : '🔊';
 $('mute-btn').addEventListener('click', () => {

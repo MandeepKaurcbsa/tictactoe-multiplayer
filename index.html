@@ -30,10 +30,6 @@
         </div>
 
         <div id="match-controls" class="match-controls" hidden>
-          <button id="header-copy-btn" class="code-btn" type="button" title="Copy invite link">
-            <span id="header-room-code">---</span>
-            <span id="header-copy-state">Copy</span>
-          </button>
           <button id="mute-btn" class="icon-btn" type="button" aria-label="Toggle sound">🔊</button>
         </div>
       </div>
@@ -168,6 +164,11 @@
           <p id="status-sub" class="muted"></p>
         </div>
 
+        <div id="left-card" class="left-actions" hidden>
+          <button id="left-share-btn" class="btn btn-secondary" type="button">Share game link</button>
+          <button id="left-new-room-btn" class="btn btn-outline" type="button">New room</button>
+        </div>
+
         <div id="match-invite" class="share-box compact" hidden>
           <div class="share-top">
             <span class="muted">Share this invite link</span>
@@ -197,10 +198,13 @@
           </div>
         </div>
 
+        <div id="leave-match-wrap" class="leave-match-wrap">
+          <button id="leave-match-btn" class="btn btn-outline" type="button">Leave match</button>
+        </div>
+
         <section id="history-section" class="history" hidden>
           <div class="history-top">
             <span class="muted small">Recent rounds</span>
-            <button id="reset-scores-btn" class="text-btn small" type="button">Reset scoreboard</button>
           </div>
           <div id="history-list" class="history-list"></div>
         </section>
