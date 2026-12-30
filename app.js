@@ -214,7 +214,7 @@ function showMatchError(message) {
 }
 
 function isRoomExpired(room, now = Date.now()) {
-  if (!room) return true;
+  if (!room || room.expired) return true;
 
   const px = room.players?.X;
   const po = room.players?.O;
@@ -223,6 +223,10 @@ function isRoomExpired(room, now = Date.now()) {
     (px && px.connected !== false ? 1 : 0) +
     (po && po.connected !== false ? 1 : 0);
 
+  // If a match already started and both players left, expire immediately
+  // even if less than 30 minutes have passed.
+  if (playerCount === 0 && room.hadTwoPlayers) return true;
+
   // Two players in the match never expire, even after 30 minutes.
   if (playerCount === 2) return false;
 
@@ -230,17 +234,17 @@ function isRoomExpired(room, now = Date.now()) {
   // so they can share it with a new player even after 30 minutes.
   if (connectedCount >= 1 && room.hadTwoPlayers) return false;
 
-  // Empty room expires once it has crossed 30 minutes from creation
-  // or its stored expiresAt timestamp.
-  if (playerCount === 0) {
+  // Room not in use (never started a 2-player match, or empty):
+  // must expire after 30 minutes of generation.
+  if (!room.hadTwoPlayers || playerCount === 0) {
     if (typeof room.createdAt === 'number' && now - room.createdAt >= ROOM_TTL_MS) {
       return true;
     }
     return typeof room.expiresAt === 'number' && room.expiresAt <= now;
   }
 
-  // Single player who never started a 2-player match (or disconnected):
-  // expires after 30 minutes.
+  // Single disconnected player after a match started:
+  // expires after 30 minutes of inactivity.
   return typeof room.expiresAt === 'number' && room.expiresAt <= now;
 }
 
@@ -409,7 +413,13 @@ async function createRoom(e) {
     return;
   }
 
-  const name = cleanName($('host-name').value, 'Maya');
+  const name = cleanName($('host-name').value, '');
+  if (!name) {
+    $('create-error').textContent = 'Please enter your name.';
+    $('create-error').hidden = false;
+    $('host-name').focus();
+    return;
+  }
   safeSetLocal('gridly_name', name);
 
   const btn = $('create-btn');
@@ -445,6 +455,7 @@ async function createRoom(e) {
       draws: 0,
       outcome: '',
       hadTwoPlayers: false,
+      expired: false,
       players: {
         [selectedMark]: hostPlayer,
       },
@@ -544,7 +555,7 @@ async function lookupRoom(raw) {
         : room.players?.X || room.players?.O;
     banner.className = `invite-banner ${available === 'X' ? 'is-x' : 'is-o'}`;
     title.textContent = `${host?.name || 'Your friend'} invited you to a match`;
-    sub.textContent = `You are automatically assigned ${available === 'X' ? 'Neon Pink X' : 'Aqua Blue O'}`;
+    sub.textContent = `You are automatically assigned ${available}`;
     badge.textContent = available;
     badge.className = `invite-badge ${available === 'X' ? 'mark-x' : 'mark-o'}`;
     badge.hidden = false;
@@ -576,7 +587,13 @@ async function joinRoom(e) {
     return;
   }
 
-  const name = cleanName($('guest-name').value, 'Liam');
+  const name = cleanName($('guest-name').value, '');
+  if (!name) {
+    $('join-error').textContent = 'Please enter your name.';
+    $('join-error').hidden = false;
+    $('guest-name').focus();
+    return;
+  }
   safeSetLocal('gridly_name', name);
   const btn = $('join-btn');
   btn.disabled = true;
@@ -818,7 +835,12 @@ async function leaveMatch() {
 
       if (remaining === 0) {
         const createdAt = typeof room.createdAt === 'number' ? room.createdAt : now;
-        room.expiresAt = now - createdAt >= ROOM_TTL_MS ? now - 1 : createdAt + ROOM_TTL_MS;
+        if (room.hadTwoPlayers || now - createdAt >= ROOM_TTL_MS) {
+          room.expired = true;
+          room.expiresAt = now - 1;
+        } else {
+          room.expiresAt = createdAt + ROOM_TTL_MS;
+        }
       } else {
         room.expiresAt = now + ROOM_TTL_MS;
       }
@@ -1014,9 +1036,6 @@ $('join-input').addEventListener('input', (e) => {
   clearTimeout(lookupTimer);
   lookupTimer = setTimeout(() => lookupRoom(e.target.value), 200);
 });
-
-const savedName = safeGetLocal('gridly_name');
-if (savedName) $('host-name').value = savedName;
 
 const urlRoom = parseRoomCode(new URLSearchParams(window.location.search).get('room'));
 if (urlRoom) {
